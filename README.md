@@ -167,3 +167,15 @@ versus 2.06 in the paper).
 This project is under the MIT license. See [LICENSE](LICENSE.txt) for details.
 
 
+
+## Experimental LoRA + REPA fork
+
+The SiT implementation and original training code are upstream work, credited above. This fork adds experimental LoRA adapters and DINOv2 representation alignment; no reproduced quality or speed improvement is claimed.
+
+Corrected the projector return/dimensions, intermediate block indexing/return, hidden-size lookup, timm DINOv2 model identifier and patch-token API, teacher normalization, mismatched token grids, EMA updates, projector synchronization in DDP, and checkpoint restore ordering. The checkpoint now saves projector/optimizer state, arguments and progress. Old incomplete checkpoints cannot resume this protocol. Resume preserves model/optimizer and progress but does not promise bitwise-identical augmentation or RNG replay.
+
+Fresh LoRA runs must supply pretrained SiT base weights with `--pretrained-ckpt PATH`. For example, with compatible SiT-XL/2 256px base weights and ImageFolder data: `torchrun --standalone --nproc_per_node=1 train.py --data-path PATH --pretrained-ckpt PATH_TO_BASE_WEIGHTS`. Use `--ckpt PATH` for a complete new-format training checkpoint. The custom loop supports velocity prediction with unweighted loss only. W&B settings are only required when `--wandb` is enabled. Full training requires CUDA, image data, VAE/teacher downloads and compatible pretrained student weights.
+
+CPU checks: install torch, torchvision, timm, peft, numpy and pytest, then `python -m pytest -q`. The synthetic one-batch check exercises the actual small SiT with LoRA, projector, token interpolation, combined loss, backpropagation and an optimizer step. It does not validate multi-GPU execution or reproduce a trained model. Full GPU training, distributed resume, sampling/FID, and upstream benchmark reproduction remain to be run.
+
+The tested Python 3.12 CPU-check package versions are recorded in `requirements-checks.txt`. This is separate from the full notebook/training dependency environment.
