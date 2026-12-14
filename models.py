@@ -17,6 +17,10 @@ from timm.models.vision_transformer import PatchEmbed, Attention, Mlp
 #               Embedding Layers for Timesteps and Class Labels                 #
 #################################################################################
 
+def modulate(x, shift, scale):
+    return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
+
+
 class TimestepEmbedder(nn.Module):
     """
     Embeds scalar timesteps into vector representations.
@@ -153,6 +157,7 @@ class SiT(nn.Module):
         learn_sigma=True,
     ):
         super().__init__()
+        self.hidden_size = hidden_size
         self.learn_sigma = learn_sigma
         self.in_channels = in_channels
         self.out_channels = in_channels * 2 if learn_sigma else in_channels
@@ -234,7 +239,9 @@ class SiT(nn.Module):
         t = self.t_embedder(t)                   # (N, D)
         y = self.y_embedder(y, self.training)    # (N, D)
         c = t + y                                # (N, D)
-        for block in self.blocks:
+        if return_repa and not 1 <= repa_depth <= len(self.blocks):
+            raise ValueError('repa_depth must select an existing transformer block')
+        for i, block in enumerate(self.blocks):
             x = block(x, c)                      # (N, T, D)
             if return_repa and i == repa_depth -1:
                 repa_h = x
@@ -243,7 +250,7 @@ class SiT(nn.Module):
         x = self.unpatchify(x)                   # (N, out_channels, H, W)
         if self.learn_sigma:
             x, _ = x.chunk(2, dim=1)
-        return x
+        return (x, repa_h) if return_repa else x
 
     def forward_with_cfg(self, x, t, y, cfg_scale):
         """

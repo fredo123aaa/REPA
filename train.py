@@ -34,21 +34,8 @@ from peft import LoraConfig, get_peft_model
 
 import timm
 import torch.nn.functional as F
-import torch.nn as nn
 
-class Projector(nn.Module):
-    def __init__(self, student_dim, teacher_dim):
-        super().__init__()
-        self.mlp = nn.Sequential(
-            nn.Linear(student_dim, teacher_dim),
-            nn.SiLU(),
-            nn.Linear(teacher_dim, student_dim)
-        )
-    def forward(self, x):
-        eturn self.mlp(x)
-
-def modulate(x, shift, scale):
-    return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
+from alignment import Projector, alignment_loss
 
 #################################################################################
 #                             Training Helper Functions                         #
@@ -129,6 +116,10 @@ def main(args):
     """
     Trains a new SiT model.
     """
+    if args.prediction != 'velocity' or args.loss_weight is not None:
+        raise ValueError('This REPA loop supports velocity prediction with unweighted loss only')
+    if args.pretrained_ckpt is None and args.ckpt is None:
+        raise ValueError('LoRA requires --pretrained-ckpt for base weights, or --ckpt to resume a complete REPA run')
     assert torch.cuda.is_available(), "Training currently requires at least one GPU."
 
     # Setup DDP:
@@ -155,9 +146,9 @@ def main(args):
         logger = create_logger(experiment_dir)
         logger.info(f"Experiment directory created at {experiment_dir}")
 
-        entity = os.environ["ENTITY"]
-        project = os.environ["PROJECT"]
         if args.wandb:
+            entity = os.environ["ENTITY"]
+            project = os.environ["PROJECT"]
             wandb_utils.initialize(args, entity, experiment_name, project)
     else:
         logger = create_logger(None)
@@ -170,35 +161,34 @@ def main(args):
         num_classes=args.num_classes
     )
 
+    student_dim = model.hidden_size
+    if args.pretrained_ckpt:
+        model.load_state_dict(find_model(args.pretrained_ckpt), strict=True)
+
     # Set up LoRA:
     lora_config = LoraConfig(
         r=16, lora_alpha=32, 
         target_modules=["qkv", "fc1", "fc2"], lora_dropout=0.05,
-        bias=None
+        bias="none"
         )
     model = get_peft_model(model, lora_config)
     model.print_trainable_parameters()
 
-    teacher = timm.create_model("vit_base_patch14_dinov2.lupa_in1k", pretrained=True).to(device)
+    teacher = timm.create_model("vit_base_patch14_dinov2.lvd142m", pretrained=True, img_size=224).to(device)
     teacher.eval()
     for p in teacher.parameters():
         p.requires_grad = False
     
     # Initialize Projector (MLP to match Student hidden dim to Teacher dim)
-    projector = Projector(model.module.hidden_size, teacher.embed_dim).to(device)
+    projector = DDP(Projector(student_dim, teacher.embed_dim).to(device), device_ids=[device])
+    teacher_config = timm.data.resolve_model_data_config(teacher)
+    teacher_mean = torch.tensor(teacher_config['mean'], device=device).view(1, 3, 1, 1)
+    teacher_std = torch.tensor(teacher_config['std'], device=device).view(1, 3, 1, 1)
     
     # Note that parameter initialization is done within the SiT constructor
     ema = deepcopy(model).to(device)  # Create an EMA of the model for use after training
     requires_grad(ema, False)
 
-    if args.ckpt is not None:
-        ckpt_path = args.ckpt
-        state_dict = find_model(ckpt_path)
-        model.load_state_dict(state_dict["model"])
-        ema.load_state_dict(state_dict["ema"])
-        opt.load_state_dict(state_dict["opt"])
-        args = state_dict["args"]
-    
     model = DDP(model.to(device), device_ids=[device])
     
     transport = create_transport(
@@ -215,6 +205,18 @@ def main(args):
     # Setup optimizer (we used default Adam betas=(0.9, 0.999) and a constant learning rate of 1e-4 in our paper):
     trainable_params = list(filter(lambda p: p.requires_grad, model.parameters())) + list(projector.parameters())
     opt = torch.optim.AdamW(trainable_params, lr=1e-4, weight_decay=0)
+
+    resume_state = None
+    if args.ckpt:
+        # Load only the new tensor/primitive checkpoint format, not pickled argparse objects.
+        resume_state = torch.load(args.ckpt, map_location='cpu', weights_only=True)
+        for key in ('model', 'ema', 'projector', 'opt', 'epoch', 'batch_in_epoch', 'train_steps'):
+            if key not in resume_state:
+                raise ValueError(f'Incomplete legacy checkpoint: missing {key}. Start a new run from base weights.')
+        model.module.load_state_dict(resume_state['model'])
+        ema.load_state_dict(resume_state['ema'])
+        projector.module.load_state_dict(resume_state['projector'])
+        opt.load_state_dict(resume_state['opt'])
 
     # Setup data:
     transform = transforms.Compose([
@@ -243,12 +245,13 @@ def main(args):
     logger.info(f"Dataset contains {len(dataset):,} images ({args.data_path})")
 
     # Prepare models for training:
-    update_ema(ema, model.module, decay=0)  # Ensure EMA is initialized with synced weights
+    if resume_state is None:
+        update_ema(ema, model.module, decay=0)  # Ensure EMA is initialized with synced weights
     model.train()  # important! This enables embedding dropout for classifier-free guidance
     ema.eval()  # EMA model should always be in eval mode
 
     # Variables for monitoring/logging purposes:
-    train_steps = 0
+    train_steps = resume_state["train_steps"] if resume_state else 0
     log_steps = 0
     running_loss = 0
     start_time = time()
@@ -272,16 +275,20 @@ def main(args):
         model_fn = ema.forward
 
     logger.info(f"Training for {args.epochs} epochs...")
-    for epoch in range(args.epochs):
+    start_epoch = resume_state["epoch"] if resume_state else 0
+    for epoch in range(start_epoch, args.epochs):
         sampler.set_epoch(epoch)
         logger.info(f"Beginning epoch {epoch}...")
-        for x, y in loader:
+        for batch_index, (x, y) in enumerate(loader):
+            if resume_state and epoch == start_epoch and batch_index <= resume_state["batch_in_epoch"]:
+                continue
             x = x.to(device)
             y = y.to(device)
             with torch.no_grad():
                 # Get Teacher features from clean images and resize to 224x224 (DINOv2 standard)
-                x_teacher = F.interpolate(x, size=(224, 224), mode='bicubic', align_corners=False)
-                teacher_out = teacher.forward_features(x_teacher)["x_norm_patchtokens"] # (N, 256, 768)
+                x_teacher = F.interpolate((x + 1) / 2, size=(224, 224), mode='bicubic', align_corners=False).clamp(0, 1)
+                x_teacher = (x_teacher - teacher_mean) / teacher_std
+                teacher_out = teacher.forward_features(x_teacher)[:, teacher.num_prefix_tokens:, :] # (N, 256, 768)
                 # Map input images to latent space + normalize latents:
                 x_latent = vae.encode(x).latent_dist.sample().mul_(0.18215)
             #Standard Transport/Flow-Matching setup
@@ -294,10 +301,7 @@ def main(args):
             diff_loss = torch.mean((model_output - ut) ** 2)
 
             # REPA Alignment Loss (Cosine Similarity)
-            student_proj = projector(student_h)
-            student_proj = F.normalize(student_proj, dim=-1)
-            teacher_out = F.normalize(teacher_out, dim=-1)
-            repa_loss = - (student_proj * teacher_out).sum(dim=-1).mean()
+            repa_loss = alignment_loss(projector(student_h), teacher_out)
 
             lambda_repa = 0.5
             loss = diff_loss + lambda_repa * repa_loss
@@ -305,6 +309,7 @@ def main(args):
             opt.zero_grad()
             loss.backward()
             opt.step()
+            update_ema(ema, model.module)
            
             # Log loss values:
             running_loss += loss.item()
@@ -337,7 +342,11 @@ def main(args):
                         "model": model.module.state_dict(),
                         "ema": ema.state_dict(),
                         "opt": opt.state_dict(),
-                        "args": args
+                        "projector": projector.module.state_dict(),
+                        "epoch": epoch,
+                        "batch_in_epoch": batch_index,
+                        "train_steps": train_steps,
+                        "args": vars(args)
                     }
                     checkpoint_path = f"{checkpoint_dir}/{train_steps:07d}.pt"
                     torch.save(checkpoint, checkpoint_path)
@@ -389,6 +398,8 @@ if __name__ == "__main__":
     parser.add_argument("--ckpt", type=str, default=None,
                         help="Optional path to a custom SiT checkpoint")
 
+    parser.add_argument('--pretrained-ckpt', default=None,
+                        help='SiT base weights loaded before LoRA; required for a fresh run')
     parse_transport_args(parser)
     args = parser.parse_args()
     main(args)

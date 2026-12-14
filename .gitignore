@@ -5,3 +5,6 @@ wandb
 samples
 results
 pretrained_models
+__pycache__/
+.pytest_cache/
+.venv/
